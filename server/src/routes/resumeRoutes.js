@@ -1,31 +1,17 @@
-const express = require("express");
+const router = require("express").Router();
+const auth = require("../middleware/auth");
+const upload = require("../middleware/upload");
+const rateLimit = require("../middleware/rateLimit");
+const c = require("../controllers/resumeController");
 
-const router = express.Router();
+// Each upload costs a Gemini call.
+const uploadLimit = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 20,
+  message: "Upload limit reached. Please try again later.",
+});
 
-const authMiddleware = require(
-  "../middleware/authMiddleware"
-);
-
-const upload = require(
-  "../middleware/uploadMiddleware"
-);
-
-const {
-  uploadResume,
-  getUserResumes,
-} = require("../controllers/resumeController");
-
-router.post(
-  "/upload",
-  authMiddleware,
-  upload.single("resume"),
-  uploadResume
-);
-
-router.get(
-  "/my-resumes",
-  authMiddleware,
-  getUserResumes
-);
+router.post("/", auth, uploadLimit, upload.single("resume"), c.uploadResume);
+router.get("/", auth, c.getMyResumes);
 
 module.exports = router;

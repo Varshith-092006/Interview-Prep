@@ -1,28 +1,12 @@
-const express = require("express");
+const router = require("express").Router();
+const auth = require("../middleware/auth");
+const rateLimit = require("../middleware/rateLimit");
+const c = require("../controllers/feedbackController");
 
-const router = express.Router();
+// Each generation costs a Gemini call.
+const generateLimit = rateLimit({ windowMs: 60 * 60 * 1000, max: 30 });
 
-const authMiddleware = require(
-  "../middleware/authMiddleware"
-);
-
-const {
-  generateInterviewFeedback,
-  getFeedback,
-} = require(
-  "../controllers/feedbackController"
-);
-
-router.post(
-  "/generate/:interviewId",
-  authMiddleware,
-  generateInterviewFeedback
-);
-
-router.get(
-  "/:interviewId",
-  authMiddleware,
-  getFeedback
-);
+router.get("/:interviewId", auth, c.getFeedback);
+router.post("/:interviewId", auth, generateLimit, c.generateFeedback);
 
 module.exports = router;

@@ -1,175 +1,30 @@
 const Feedback = require("../models/Feedback");
-const model = require("../config/gemini");
-const Transcript = require("../models/Transcript");
 const Interview = require("../models/Interview");
+const { getOrCreateFeedback } = require("../services/feedbackService");
+const { sendServerError, notFound } = require("../utils/http");
 
-exports.generateInterviewFeedback = async (req, res) => {
+// GET /api/feedback/:interviewId   (feedback is null if not generated yet)
+exports.getFeedback = async (req, res) => {
   try {
-    const interviewId = req.params.interviewId;
+    const interview = await Interview.findOwned(req.params.interviewId, req.user._id);
+    if (!interview) return notFound(res, "Interview");
 
-    // CHECK EXISTING FEEDBACK
-    const existingFeedback = await Feedback.findOne({
-      interview: interviewId,
-    });
+    const feedback = await Feedback.findOne({ interview: interview._id });
+    res.status(200).json({ success: true, feedback });
+  } catch (error) {
+    sendServerError(res, error);
+  }
+};
 
-    if (existingFeedback) {
-      return res.status(200).json({
-        success: true,
-        feedback: existingFeedback,
-      });
-    }
+// POST /api/feedback/:interviewId   (generates it with Gemini, or returns the existing one)
+exports.generateFeedback = async (req, res) => {
+  try {
+    const interview = await Interview.findOwned(req.params.interviewId, req.user._id);
+    if (!interview) return notFound(res, "Interview");
 
-    // GET INTERVIEW
-    const interview = await Interview.findById(interviewId);
-
-    if (!interview) {
-      return res.status(404).json({
-        success: false,
-        message: "Interview not found",
-      });
-    }
-
-    // GET TRANSCRIPTS FOR VOICE INTERVIEW EVALUATION
-    const transcripts = await Transcript.find({
-      interview: interviewId,
-    }).sort({
-      createdAt: 1,
-    });
-
-    const transcriptText = transcripts
-      .map((message) => `${message.speaker}: ${message.text}`)
-      .join("\n");
-
-    const prompt = `
-You are an expert AI interview evaluator.
-
-Analyze this realtime interview transcript.
-
-Provide response ONLY in valid JSON format.
-
-{
-  "technicalScore": number,
-  "communicationScore": number,
-  "confidenceScore": number,
-  "strengths": [],
-  "weaknesses": [],
-  "recommendations": [],
-  "perQuestionFeedback": [
-    {
-      "question": "",
-      "answerTranscript": "",
-      "score": 0,
-      "strengths": [],
-      "weaknesses": [],
-      "improvements": [],
-      "feedback": ""
-    }
-  ],
-  "overallFeedback": ""
-}
-
-TRANSCRIPT:
-${transcriptText}
-`;
-
-    const result = await model.generateContent(prompt);
-    const response = await result.response.text();
-    const aiFeedback = JSON.parse(
-      response.replace(/```json|```/g, "")
-    );
-
-      // SAVE FEEDBACK
-
-      const feedback =
-        await Feedback.create({
-
-          interview:
-            interviewId,
-
-          technicalScore:
-            aiFeedback.technicalScore,
-
-          communicationScore:
-            aiFeedback.communicationScore,
-
-          confidenceScore:
-            aiFeedback.confidenceScore,
-
-          strengths:
-            aiFeedback.strengths,
-
-          weaknesses:
-            aiFeedback.weaknesses,
-
-          recommendations:
-            aiFeedback.recommendations,
-          perQuestionFeedback:
-            aiFeedback.perQuestionFeedback ||
-            [],
-
-          overallFeedback:
-            aiFeedback.overallFeedback,
-        });
-
-      const overallNumericScore = Math.round(
-        (
-          (Number(aiFeedback.technicalScore) || 0) +
-          (Number(aiFeedback.communicationScore) || 0) +
-          (Number(aiFeedback.confidenceScore) || 0)
-        ) / 3
-      );
-
-      await Interview.findByIdAndUpdate(
-        interviewId,
-        { score: overallNumericScore },
-        { new: false }
-      );
-
-      res.status(201).json({
-
-        success: true,
-
-        feedback,
-      });
-
-    } catch (error) {
-
-      console.log(error);
-
-      res.status(500).json({
-
-        success: false,
-
-        message:
-          error.message,
-      });
-    }
-  };
-
-exports.getFeedback =
-  async (req, res) => {
-
-    try {
-
-      const feedback =
-        await Feedback.findOne({
-          interview:
-            req.params
-              .interviewId,
-        });
-
-      res.status(200).json({
-        success: true,
-        feedback,
-      });
-
-    } catch (error) {
-
-      res.status(500).json({
-        success: false,
-        message:
-          error.message,
-      });
-
-    }
-  };
+    const { feedback, created } = await getOrCreateFeedback(interview);
+    res.status(created ? 201 : 200).json({ success: true, feedback });
+  } catch (error) {
+    sendServerError(res, error, "Could not generate feedback. Please try again.");
+  }
+};

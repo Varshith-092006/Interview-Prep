@@ -1,38 +1,32 @@
+// Express app: global middleware + one router per feature.
+
 const express = require("express");
 const cors = require("cors");
-
-const authRoutes = require("./routes/authRoutes");
-const resumeRoutes = require("./routes/resumeRoutes");
-const interviewRoutes = require("./routes/interviewRoutes");
-const feedbackRoutes = require("./routes/feedbackRoutes");
-const analyticsRoutes = require("./routes/analyticsRoutes");
-const transcriptRoutes = require("./routes/transcriptRoutes");
-const realtimeInterviewRoutes = require("./routes/realtimeInterviewRoutes");
-const errorMiddleware = require("./middleware/errorMiddleware");
+const errorHandler = require("./middleware/errorHandler");
 
 const app = express();
 
+app.disable("x-powered-by");
+
+// Behind a hosting proxy (Render, Railway, ...) this makes req.ip the real
+// client IP, which the rate limiter relies on.
+if (process.env.NODE_ENV === "production") app.set("trust proxy", 1);
+
 app.use(
   cors({
-    origin:
-      process.env.NODE_ENV === "production"
-        ? process.env.CLIENT_URL
-        : "http://localhost:5173",
+    origin: process.env.NODE_ENV === "production" ? process.env.CLIENT_URL : "http://localhost:5173",
     credentials: true,
   })
 );
+app.use(express.json({ limit: "100kb" }));
 
-app.use(express.json());
+app.use("/api/auth", require("./routes/authRoutes"));
+app.use("/api/resumes", require("./routes/resumeRoutes"));
+app.use("/api/interviews", require("./routes/interviewRoutes"));
+app.use("/api/voice", require("./routes/voiceRoutes"));
+app.use("/api/feedback", require("./routes/feedbackRoutes"));
+app.use("/api/analytics", require("./routes/analyticsRoutes"));
 
-app.use("/api/auth", authRoutes);
-app.use("/api/resume", resumeRoutes);
-app.use("/api/interviews", interviewRoutes);
-app.use("/api/interview", interviewRoutes); // Support alias
-app.use("/api/feedback", feedbackRoutes);
-app.use("/api/analytics", analyticsRoutes);
-app.use("/api/transcripts", transcriptRoutes);
-app.use("/api/realtime-interview", realtimeInterviewRoutes);
-
-app.use(errorMiddleware);
+app.use(errorHandler);
 
 module.exports = app;
