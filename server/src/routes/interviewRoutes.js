@@ -1,39 +1,12 @@
-// routes/interviewRoutes.js
+const router = require("express").Router();
+const auth = require("../middleware/auth");
+const c = require("../controllers/interviewController");
 
-const express = require("express");
+router.use(auth); // every interview route requires login
 
-const {
-  createInterview,
-  getUserInterviews,
-  getSingleInterview,completeInterview
-} = require("../controllers/interviewController");
-
-const authMiddleware = require("../middleware/authMiddleware");
-
-const router = express.Router();
-
-router.post(
-  "/create",
-  authMiddleware,
-  createInterview
-);
-
-router.get(
-  "/my-interviews",
-  authMiddleware,
-  getUserInterviews
-);
-
-router.get(
-  "/:id",
-  authMiddleware,
-  getSingleInterview
-);
-
-router.put(
-  "/:id/complete",
-  authMiddleware,
-  completeInterview
-);
+router.post("/", c.createInterview);
+router.get("/", c.getMyInterviews);
+router.get("/:id", c.getInterview);
+router.put("/:id/bookmark", c.toggleBookmark);
 
 module.exports = router;

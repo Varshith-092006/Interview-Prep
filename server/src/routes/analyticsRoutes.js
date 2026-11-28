@@ -1,25 +1,7 @@
-const express = require(
-  "express"
-);
+const router = require("express").Router();
+const auth = require("../middleware/auth");
+const c = require("../controllers/analyticsController");
 
-const router =
-  express.Router();
-
-const authMiddleware =
-  require(
-    "../middleware/authMiddleware"
-  );
-
-const {
-  getAnalytics,
-} = require(
-  "../controllers/analyticsController"
-);
-
-router.get(
-  "/overview",
-  authMiddleware,
-  getAnalytics
-);
+router.get("/", auth, c.getAnalytics);
 
 module.exports = router;
