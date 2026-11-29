@@ -1,107 +1,99 @@
-# Event-Driven Architecture: Kafka + Transactional Outbox
+# Background Jobs: Kafka + Outbox
 
-Slow or external work (Gemini calls, Vapi cleanup, emails) runs in background workers fed by Kafka, so
-HTTP requests return immediately and the heavy work scales horizontally.
+Slow work (Gemini calls, deleting Vapi assistants, emails) runs as **background jobs**, so a request can
+answer straight away. With Kafka, many worker processes can share those jobs.
+
+## The 5 files
+
+| File | What it does |
+| ---- | ------------ |
+| [`events/topics.js`](../server/src/events/topics.js) | The list of topics and how many partitions each one has |
+| [`events/outbox.js`](../server/src/events/outbox.js) | `inTransaction()` + `addEvent()`: save the data and its job together |
+| [`events/relay.js`](../server/src/events/relay.js) | Every second: send waiting jobs to Kafka (or run them directly without Kafka) |
+| [`events/kafka.js`](../server/src/events/kafka.js) | Connect, send to a topic, create topics, read topics (consumers) |
+| [`events/handlers/`](../server/src/events/handlers/index.js) | The code each job runs, plus a check so a job never runs twice |
 
 ## Topics, partitions and consumer groups
 
 ```mermaid
 flowchart LR
-    API["API server<br/>(outbox relay)"]
-    FW["Feedback worker<br/>(outbox relay)"]
+    API["API server<br/>(relay)"]
 
     T1[["resume.uploaded<br/>6 partitions · key userId"]]
     T2[["interview.completed<br/>6 partitions · key interviewId"]]
     T3[["vapi.cleanup<br/>3 partitions · key interviewId"]]
     T4[["feedback.generated<br/>3 partitions · key userId"]]
-    DLQ[["dead-letter<br/>3 partitions"]]
 
     C1("resume-analyzer")
     C2("feedback-generator")
     C3("vapi-cleaner")
     C4("notifier")
-    OPS("Ops review / replay")
 
     API --> T1 --> C1
     API --> T2 --> C2
     API --> T3 --> C3
-    FW --> T4 --> C4
-    C1 & C2 & C3 & C4 -. after 3 failed attempts .-> DLQ --> OPS
+    API --> T4 --> C4
+    C2 -. queues .-> API
 ```
 
-| Topic                 | Partitions | Key           | Produced by                      | Consumer group       | What the consumer does                      |
+| Topic                 | Partitions | Key           | Created by                       | Consumer group       | What the job does                           |
 | --------------------- | ---------- | ------------- | -------------------------------- | -------------------- | ------------------------------------------- |
 | `resume.uploaded`     | 6          | `userId`      | `POST /api/resumes`              | `resume-analyzer`    | Gemini resume analysis → `Resume` ready     |
 | `interview.completed` | 6          | `interviewId` | `POST /api/voice/:id/complete`, `POST /api/feedback/:id` | `feedback-generator` | Gemini grading → `Feedback` saved |
 | `vapi.cleanup`        | 3          | `interviewId` | `complete` / `start` (old assistant) | `vapi-cleaner`   | Deletes the Vapi assistant                  |
-| `feedback.generated`  | 3          | `userId`      | `feedback-generator`             | `notifier`           | "Your report is ready" email (if SMTP set)  |
-| `dead-letter`         | 3          | original key  | any consumer, after 3 failures   | — (manual)           | Inspect in Kafka UI, fix, replay            |
+| `feedback.generated`  | 3          | `userId`      | `feedback-generator` job         | `notifier`           | "Your report is ready" email (if SMTP set)  |
 
-**Why these numbers?** A partition is consumed by at most one member of a group, so partitions = the
-maximum parallelism. The two Gemini-bound topics get 6 (run up to 6 workers); the light ones get 3.
-Keys keep all events of one interview on one partition, so they're processed in order.
-Replication factor is configurable (`KAFKA_REPLICATION_FACTOR`, use 3 in production).
+**Why these numbers?** One partition is read by only one worker in a group, so the partition count is the
+most workers that can share a topic. The two Gemini topics get 6; the light ones get 3. The key keeps all
+jobs for one interview in the same partition, so they run in order.
 
-## Transactional outbox (no lost events)
-
-Writing to MongoDB and *then* to Kafka is unsafe: if Kafka is down, or the process crashes between the two
-writes, the event is lost and the interview is never graded. Instead:
+## The flow
 
 ```mermaid
 sequenceDiagram
     participant C as Controller
     participant DB as MongoDB
-    participant R as Outbox relay
+    participant R as Relay
     participant K as Kafka
-    participant W as Worker (consumer group)
+    participant W as Worker
 
-    C->>DB: BEGIN TRANSACTION
-    C->>DB: update interview (status: Completed)
-    C->>DB: insert OutboxEvent (status: pending)
-    C->>DB: COMMIT (both or neither)
-    C-->>C: respond 200 immediately
+    C->>DB: in ONE transaction: update interview + add OutboxEvent (pending)
+    C-->>C: reply to the browser immediately
     loop every second
-        R->>DB: claim due events (atomic lock)
-        R->>K: produce (idempotent producer, acks=all)
-        R->>DB: mark published
+        R->>DB: find pending jobs
+        R->>K: send to the topic
+        R->>DB: mark published (or retry later if Kafka is down)
     end
-    K->>W: deliver message
-    W->>DB: already processed? (ProcessedEvent)
-    W->>W: do the work (Gemini…)
-    W->>DB: save result (+ next outbox event) in one transaction
-    W->>DB: record ProcessedEvent
-    W-->>K: commit offset
+    K->>W: deliver the message
+    W->>DB: already done? (ProcessedEvent) → skip
+    W->>W: run the job (Gemini…)
+    W->>DB: save the result, record ProcessedEvent
 ```
-
-Code: [`events/outbox.js`](../server/src/events/outbox.js) (write), [`events/relay.js`](../server/src/events/relay.js) (publish),
-[`events/consumers.js`](../server/src/events/consumers.js) (consume), [`events/idempotency.js`](../server/src/events/idempotency.js) (dedupe).
 
 ## What happens when something fails
 
-| Failure                                  | Result                                                                                                  |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| MongoDB write fails / request crashes    | Transaction rolls back → **no data and no event**. Nothing half-done.                                    |
-| **Kafka broker down**                    | Events stay `pending` in MongoDB; the relay retries with backoff (2s → 60s max), **forever**. When the broker returns they are published in order. `GET /api/health` shows the backlog. |
-| Relay instance dies mid-publish          | Its lock expires after 2 minutes and another instance (or the restarted one) takes the event over.        |
-| Duplicate publish (retry after timeout)  | Idempotent producer de-duplicates in the broker; consumers also skip already-processed event IDs.         |
-| Worker crashes mid-message               | Offset isn't committed → Kafka redelivers → `ProcessedEvent` check + idempotent handlers prevent double work. |
-| Gemini/Vapi error                        | Retried 3× with backoff, then sent to `dead-letter`; the interview/resume is marked `failed` so the UI can offer a retry. |
-| Permanent problem (e.g. nothing said)    | Not retried: the interview is marked `no_answers` with an explanation.                                   |
+| Failure                         | Result |
+| ------------------------------- | ------ |
+| Crash while saving              | The transaction saves nothing, so there's no half-done data. |
+| **Kafka is down**               | Jobs stay `pending` in MongoDB. The relay retries (2s, 4s, 8s … max 60s) until Kafka is back. Nothing is lost. `GET /api/health` shows how many are waiting. |
+| The same job arrives twice      | `ProcessedEvent` remembers finished jobs, so the repeat is skipped. |
+| Worker crashes during a job     | Kafka gives the message to a worker again; the "already done" check prevents double work. |
+| Gemini/Vapi error               | The worker tries 3 times. If all fail, the interview/resume is marked `failed` and the UI shows a Retry button. |
+| Nothing was said in the interview | Not retried: the interview is marked `no_answers` with an explanation. |
 
 ## Two modes: `EVENT_BUS`
 
-| `EVENT_BUS`        | Where handlers run                                 | Needs Kafka | Use for                         |
-| ------------------ | -------------------------------------------------- | ----------- | ------------------------------- |
-| `inline` (default) | Inside the API process, called by the relay        | No          | Simple hosting (Render), dev    |
-| `kafka`            | In `npm run worker` processes (scale horizontally) | Yes         | Production scale                |
+| `EVENT_BUS`        | Where jobs run                                     | Needs Kafka | Use for                      |
+| ------------------ | -------------------------------------------------- | ----------- | ---------------------------- |
+| `inline` (default) | Inside the API: the relay runs the job itself      | No          | Simple hosting (Render), dev |
+| `kafka`            | In `npm run worker` processes (start more to scale) | Yes        | Bigger scale                 |
 
-Both modes use the outbox and the same handlers. In inline mode a handler that fails 5 times marks the
-outbox event `failed` (the inline equivalent of the dead-letter topic).
+Both modes use the outbox and the same job code. Without Kafka, a job that fails 5 times is marked `failed`.
 
 ## Run it locally with Kafka
 
 ```bash
-docker compose up -d                       # MongoDB replica set + Kafka + Kafka UI (http://localhost:8080)
+docker compose up -d        # MongoDB replica set + Kafka + Kafka UI (http://localhost:8080)
 
 # server/.env
 #   MONGO_URI=mongodb://localhost:27017/prepwise?replicaSet=rs0
@@ -109,17 +101,15 @@ docker compose up -d                       # MongoDB replica set + Kafka + Kafka
 #   KAFKA_BROKERS=localhost:9092
 
 cd server
-npm run kafka:topics                       # creates the 5 topics (the worker also does this)
-npm run dev                                # API + outbox relay
-npm run worker                             # consumers — start more copies to scale
+npm run dev                 # API + relay (also creates the topics)
+npm run worker              # reads the topics and runs the jobs; start more copies to scale
 ```
 
-Try the broker-failure case: `docker compose stop kafka`, finish an interview (the API still answers),
-watch `GET /api/health` → `outbox.pending` grow, then `docker compose start kafka` and see it drain.
+Try the "Kafka is down" case: `docker compose stop kafka`, finish an interview (the API still answers),
+watch `GET /api/health` → `outbox.pending` go up, then `docker compose start kafka` and watch it go back to 0.
 
 ## Production notes
 
-- MongoDB must be a replica set (MongoDB Atlas always is).
-- Managed Kafka: set `KAFKA_BROKERS`, `KAFKA_USERNAME`, `KAFKA_PASSWORD` (SASL/TLS is enabled automatically), and `KAFKA_REPLICATION_FACTOR=3`.
+- MongoDB must be a replica set (MongoDB Atlas always is); transactions need it.
+- Hosted Kafka: set `KAFKA_BROKERS`, `KAFKA_USERNAME` and `KAFKA_PASSWORD` (TLS is turned on automatically).
 - Run the worker as a separate service (e.g. a Render *Background Worker* with start command `npm run worker`).
-- The relay can run on every API instance; set `RUN_RELAY=false` where you don't want it.

@@ -1,6 +1,5 @@
-// Consumer group "feedback-generator" ← topic interview.completed
-// Grades the transcript with Gemini, then saves the report, updates the interview
-// and emits feedback.generated — all in ONE transaction (outbox pattern again).
+// Job for topic "interview.completed": grade the transcript with Gemini, then save
+// the report, update the interview and queue "feedback.generated" in ONE transaction.
 
 const Feedback = require("../../models/Feedback");
 const Interview = require("../../models/Interview");
@@ -9,9 +8,9 @@ const { inTransaction, addEvent } = require("../outbox");
 const { TOPICS } = require("../topics");
 
 module.exports = {
-  consumer: "feedback-generator",
+  name: "feedback-generator",
 
-  async handle({ data }) {
+  async run({ data }) {
     const interview = await Interview.findById(data.interviewId);
     if (!interview) return;
 
@@ -45,7 +44,7 @@ module.exports = {
     }
   },
 
-  async onGiveUp({ data }) {
+  async onFail({ data }) {
     await Interview.updateOne(
       { _id: data.interviewId, feedbackStatus: "pending" },
       { feedbackStatus: "failed", feedbackError: "Grading failed. Please try again." }

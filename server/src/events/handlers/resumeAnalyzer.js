@@ -1,13 +1,12 @@
-// Consumer group "resume-analyzer" ← topic resume.uploaded
-// Sends the extracted resume text to Gemini and stores the structured result.
+// Job for topic "resume.uploaded": send the resume text to Gemini and save the result.
 
 const Resume = require("../../models/Resume");
 const { analyzeText } = require("../../services/resumeService");
 
 module.exports = {
-  consumer: "resume-analyzer",
+  name: "resume-analyzer",
 
-  async handle({ data }) {
+  async run({ data }) {
     const resume = await Resume.findById(data.resumeId);
     if (!resume || resume.status === "ready") return; // deleted, or already analyzed
 
@@ -21,8 +20,8 @@ module.exports = {
     await resume.save();
   },
 
-  // Called once all retries are used up.
-  async onGiveUp({ data }) {
+  // Called when every retry has failed.
+  async onFail({ data }) {
     await Resume.updateOne(
       { _id: data.resumeId, status: "processing" },
       { status: "failed", error: "We couldn't analyze this resume. Please try uploading it again." }

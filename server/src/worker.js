@@ -1,30 +1,26 @@
-// Worker entry point (EVENT_BUS=kafka): runs the Kafka consumer groups.
-// Start as many copies as you like — Kafka spreads each topic's partitions across them.
-//   npm run worker
+// Worker (only for EVENT_BUS=kafka): reads jobs from Kafka and runs them.
+// Start as many copies as you like with `npm run worker`; Kafka shares the work between them.
 
 require("dotenv").config();
 const mongoose = require("mongoose");
-const bus = require("./events/bus");
+const kafka = require("./events/kafka");
 
 const start = async () => {
-  if (bus.mode() !== "kafka") {
-    console.log("EVENT_BUS is not 'kafka': events are handled inside the API process, no worker needed.");
+  if (!kafka.useKafka()) {
+    console.log("EVENT_BUS is not 'kafka': jobs run inside the API, no worker needed.");
     process.exit(0);
   }
-
-  const { ensureTopics, disconnectProducer } = require("./events/kafka");
-  const { startConsumers, stopConsumers } = require("./events/consumers");
 
   await mongoose.connect(process.env.MONGO_URI);
   console.log("[worker] MongoDB connected");
 
-  await ensureTopics();
-  await startConsumers();
+  await kafka.createTopics();
+  await kafka.startConsumers();
 
   const shutdown = async () => {
     console.log("[worker] shutting down...");
-    await stopConsumers();
-    await disconnectProducer();
+    await kafka.stopConsumers();
+    await kafka.disconnect();
     await mongoose.disconnect();
     process.exit(0);
   };

@@ -1,24 +1,21 @@
-// Write business data and the events it causes atomically.
+// Save data AND the job it needs in one go, so they can never get out of sync.
 //
 //   await inTransaction(async (session) => {
-//     await interview.save({ session });
-//     await addEvent(session, TOPICS.INTERVIEW_COMPLETED, interview._id, { interviewId });
+//     await interview.save({ session });                                          // the data
+//     await addEvent(session, TOPICS.INTERVIEW_COMPLETED, interview._id, {...});   // the job
 //   });
 //
-// If anything inside throws, MongoDB rolls back BOTH the data and the event,
-// so no event is ever published for a change that didn't happen.
+// "Transaction" = MongoDB saves everything inside it together, or nothing at all.
+// The job is only a row in the OutboxEvent collection; relay.js sends it on later.
 
 const mongoose = require("mongoose");
 const OutboxEvent = require("../models/OutboxEvent");
 
-// Mongoose retries the callback automatically on transient transaction errors.
-// Note: MongoDB transactions need a replica set (MongoDB Atlas always is one).
+// Mongoose creates the `session` and passes it to your function.
+// Every save that should be part of the transaction must be given that session.
 const inTransaction = (fn) => mongoose.connection.transaction(fn);
 
-const addEvent = async (session, topic, key, payload) => {
-  if (!session) throw new Error("addEvent must be called inside inTransaction()");
-  const [event] = await OutboxEvent.create([{ topic, key: String(key), payload }], { session });
-  return event;
-};
+const addEvent = (session, topic, key, payload) =>
+  OutboxEvent.create([{ topic, key: String(key), payload }], { session });
 
 module.exports = { inTransaction, addEvent };

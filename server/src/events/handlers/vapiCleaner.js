@@ -1,12 +1,11 @@
-// Consumer group "vapi-cleaner" ← topic vapi.cleanup
-// Deletes a finished interview's Vapi assistant. Retried if Vapi is unreachable.
+// Job for topic "vapi.cleanup": delete a finished interview's Vapi assistant.
 
 const { deleteAssistant } = require("../../services/vapiService");
 
 module.exports = {
-  consumer: "vapi-cleaner",
+  name: "vapi-cleaner",
 
-  async handle({ data }) {
+  async run({ data }) {
     await deleteAssistant(data.assistantId); // throws on failure → retried; "not found" counts as done
   },
 };
