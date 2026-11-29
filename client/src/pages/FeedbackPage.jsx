@@ -4,8 +4,8 @@ import { motion } from "framer-motion";
 import toast from "react-hot-toast";
 import Skeleton from "react-loading-skeleton";
 import api from "../services/api";
-import useFetch from "../hooks/useFetch";
-import { Card, EmptyState, Page, PageHeader, PrimaryButton } from "../components/ui";
+import usePolling from "../hooks/usePolling";
+import { Card, EmptyState, Page, PageHeader, PrimaryButton, Spinner } from "../components/ui";
 
 // Circular 0–10 score indicator.
 const ScoreRing = ({ score = 0, label, color }) => {
@@ -59,23 +59,26 @@ const BulletList = ({ title, items = [], dot, icon, iconColor, emptyText }) => (
 
 const FeedbackPage = () => {
   const { id } = useParams();
-  const {
-    data: feedback,
-    setData: setFeedback,
-    loading,
-  } = useFetch(`/feedback/${id}`, (res) => res.feedback, "Failed to load feedback");
-  const [generating, setGenerating] = useState(false);
+  // Grading runs in the background on the server; poll while it is pending.
+  const { data, setData, loading, restart } = usePolling(`/feedback/${id}`, {
+    isDone: (res) => res.status !== "pending",
+    interval: 3000,
+  });
+  const [retrying, setRetrying] = useState(false);
+  const feedback = data?.feedback;
+  const status = data?.status;
 
-  // Lets the user retry if grading failed when the interview ended.
-  const generateFeedback = async () => {
-    setGenerating(true);
+  // Queue grading again, e.g. after it failed.
+  const retry = async () => {
+    setRetrying(true);
     try {
-      const { data } = await api.post(`/feedback/${id}`);
-      setFeedback(data.feedback);
+      await api.post(`/feedback/${id}`);
+      setData({ status: "pending" });
+      restart();
     } catch (error) {
-      toast.error(error.response?.data?.message || "Could not generate feedback");
+      toast.error(error.response?.data?.message || "Could not start grading");
     } finally {
-      setGenerating(false);
+      setRetrying(false);
     }
   };
 
@@ -89,19 +92,32 @@ const FeedbackPage = () => {
     );
   }
 
+  if (status === "pending") {
+    return (
+      <EmptyState
+        icon="⏳"
+        title="Grading your interview"
+        text="Our AI is reviewing your answers. This usually takes under a minute, and this page updates on its own."
+      >
+        <div className="flex justify-center">
+          <Spinner className="border-white/20 border-t-white" />
+        </div>
+      </EmptyState>
+    );
+  }
+
+  if (status === "no_answers") {
+    return <EmptyState icon="🔇" title="Nothing to grade" text={data.message} />;
+  }
+
   if (!feedback) {
     return (
       <EmptyState
         icon="📋"
-        title="Feedback Not Found"
-        text="This interview may not have been completed yet, or grading failed."
+        title={status === "failed" ? "Grading failed" : "No report yet"}
+        text={data?.message || "This interview may not have been completed yet."}
       >
-        <PrimaryButton
-          onClick={generateFeedback}
-          loading={generating}
-          loadingText="Generating..."
-          className="px-6"
-        >
+        <PrimaryButton onClick={retry} loading={retrying} loadingText="Starting..." className="px-6">
           Generate feedback
         </PrimaryButton>
       </EmptyState>

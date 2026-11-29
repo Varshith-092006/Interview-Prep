@@ -12,6 +12,7 @@ sequenceDiagram
     participant API as Express API
     participant DB as MongoDB
     participant Vapi
+    participant K as Kafka / worker
     participant Gemini
 
     User->>Page: Fill in role, mode, seniority… (CreateInterviewPage)
@@ -35,13 +36,15 @@ sequenceDiagram
 
     Vapi-->>Page: call-end (AI said "This concludes our interview")
     Page->>API: POST /api/voice/:id/complete
-    API->>Vapi: Delete assistant
-    API->>DB: Interview status: Completed
-    Page->>API: POST /api/feedback/:id
-    API->>DB: Load transcript
-    API->>Gemini: Grade transcript (JSON mode)
-    API->>DB: Save Feedback, set Interview.score
-    Page->>Page: Navigate to /feedback/:id
+    API->>DB: ONE transaction: Interview Completed + outbox events
+    API-->>Page: 200 (immediately)
+    Page->>Page: Navigate to /feedback/:id, poll status
+
+    API->>K: Outbox relay publishes interview.completed + vapi.cleanup
+    K->>Gemini: feedback-generator grades transcript (JSON mode)
+    K->>DB: ONE transaction: save Feedback + score + feedback.generated event
+    K->>Vapi: vapi-cleaner deletes the assistant
+    Page->>API: GET /api/feedback/:id → status ready
 ```
 
 ## Step by step
@@ -92,28 +95,30 @@ and ignores lines once the interview is completed.
 `finish()` runs **once** (guarded by a ref, because both the *End* button and `call-end` trigger it):
 
 1. Stop the Vapi call.
-2. `POST /api/voice/:id/complete` → status `Completed`, Vapi assistant deleted.
-3. `POST /api/feedback/:id` → grading (next step).
-4. Navigate to `/feedback/:id`. If nothing was said, the server answers `422` and the user is sent back to
-   the dashboard with an explanation instead.
+2. `POST /api/voice/:id/complete` — in **one MongoDB transaction** the interview becomes `Completed`
+   (`feedbackStatus: pending`) and two outbox events are written: `interview.completed` and `vapi.cleanup`.
+   Calling it twice is harmless: an already completed interview queues nothing new.
+3. Navigate to `/feedback/:id` right away.
 
-### 5. Grade with Gemini
+### 5. Grade in the background
 
-`controllers/feedbackController.js#generateFeedback` → `services/feedbackService.js#getOrCreateFeedback`:
+The outbox relay publishes `interview.completed` (to Kafka, or straight to the handler when `EVENT_BUS=inline`).
+The `feedback-generator` handler ([`events/handlers/feedbackGenerator.js`](../server/src/events/handlers/feedbackGenerator.js)):
 
-1. Returns existing feedback if there is one.
-2. Refuses (422) if the candidate never spoke.
-3. Sends the transcript to Gemini with explicit 0–10 scoring rules (`config/gemini.js#generateJSON`, JSON mode, one retry).
-4. Cleans the answer (`utils/sanitize.js`): numbers clamped to 0–10, a 0–100 reply converted, lists forced to strings.
-5. Saves one `Feedback` document (unique per interview) and sets `Interview.score` to the mean of the three scores.
+1. Skips the event if it was already processed (idempotent consumer) or a report already exists.
+2. If the candidate never spoke, marks the interview `no_answers` (no retry, no invented score).
+3. Grades the transcript with Gemini (`services/feedbackService.js#gradeInterview`, JSON mode, 0–10 rules, sanitized output).
+4. In one transaction: saves the `Feedback`, sets `Interview.score` + `feedbackStatus: ready`, and writes a
+   `feedback.generated` outbox event (consumed by the `notifier`).
+5. On Gemini errors it is retried; after the last attempt the interview is marked `failed`.
 
-Simultaneous requests for the same interview share one Gemini call, so a double click can't create two reports.
+Meanwhile `vapi-cleaner` deletes the Vapi assistant. See [kafka-architecture.md](kafka-architecture.md).
 
 ### 6. Show the report
 
-`FeedbackPage.jsx` loads `GET /api/feedback/:id` and shows score rings, overall feedback, strengths,
-weaknesses, recommendations and an expandable per-question analysis. If grading failed earlier, it offers a
-**Generate feedback** button.
+`FeedbackPage.jsx` polls `GET /api/feedback/:id` (via `usePolling`) while the status is `pending`, then shows score rings, overall feedback, strengths,
+weaknesses, recommendations and an expandable per-question analysis. If grading failed, it offers a
+**Generate feedback** button (`POST /api/feedback/:id` queues the event again).
 
 ## Data model
 

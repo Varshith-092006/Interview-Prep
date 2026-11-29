@@ -74,11 +74,13 @@ const CreateInterviewPage = () => {
           ) : (
             <select name="resumeId" value={form.resumeId} onChange={handleChange} className={inputClass}>
               <option value="">Continue without resume</option>
-              {(resumes || []).map((r) => (
-                <option key={r._id} value={r._id}>
-                  {r.originalName} — ATS {r.atsScore}
-                </option>
-              ))}
+              {(resumes || [])
+                .filter((r) => !r.status || r.status === "ready")
+                .map((r) => (
+                  <option key={r._id} value={r._id}>
+                    {r.originalName} — ATS {r.atsScore}
+                  </option>
+                ))}
             </select>
           )}
         </div>

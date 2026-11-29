@@ -3,7 +3,9 @@
 const Interview = require("../models/Interview");
 const Resume = require("../models/Resume");
 const Transcript = require("../models/Transcript");
-const { createAssistant, deleteAssistant } = require("../services/vapiService");
+const { createAssistant } = require("../services/vapiService");
+const { inTransaction, addEvent } = require("../events/outbox");
+const { TOPICS } = require("../events/topics");
 const { sendServerError, notFound } = require("../utils/http");
 
 // POST /api/voice/:id/start
@@ -18,14 +20,20 @@ exports.startSession = async (req, res) => {
       ? await Resume.findOne({ _id: interview.resume, user: req.user._id }).lean()
       : null;
 
-    // Replace any assistant left over from a previous attempt.
-    await deleteAssistant(interview.vapiAssistantId);
+    const previousAssistantId = interview.vapiAssistantId;
     const assistantId = await createAssistant(interview, resume?.parsedData);
 
-    interview.vapiAssistantId = assistantId;
-    interview.status = "Active";
-    interview.startedAt = interview.startedAt || new Date();
-    await interview.save();
+    await inTransaction(async (session) => {
+      interview.vapiAssistantId = assistantId;
+      interview.status = "Active";
+      interview.startedAt = interview.startedAt || new Date();
+      await interview.save({ session });
+
+      // An assistant left over from a previous attempt is deleted in the background.
+      if (previousAssistantId) {
+        await addEvent(session, TOPICS.VAPI_CLEANUP, interview._id, { assistantId: previousAssistantId });
+      }
+    });
 
     res.status(200).json({
       success: true,
@@ -67,19 +75,39 @@ exports.saveTranscriptLine = async (req, res) => {
 };
 
 // POST /api/voice/:id/complete
+// Marks the interview complete and, in the SAME transaction, queues grading and
+// assistant cleanup. Responds immediately; the feedback page polls for the report.
 exports.completeSession = async (req, res) => {
   try {
     const interview = await Interview.findOwned(req.params.id, req.user._id, "+vapiAssistantId");
     if (!interview) return notFound(res, "Interview");
 
-    await deleteAssistant(interview.vapiAssistantId);
+    // Calling complete twice (End button + call-end) must not queue grading twice.
+    if (interview.status === "Completed") {
+      return res.status(200).json({ success: true, feedbackStatus: interview.feedbackStatus });
+    }
 
-    interview.status = "Completed";
-    interview.endedAt = new Date();
-    interview.vapiAssistantId = "";
-    await interview.save();
+    const assistantId = interview.vapiAssistantId;
 
-    res.status(200).json({ success: true });
+    await inTransaction(async (session) => {
+      interview.set({
+        status: "Completed",
+        endedAt: new Date(),
+        vapiAssistantId: "",
+        feedbackStatus: "pending",
+        feedbackError: "",
+      });
+      await interview.save({ session });
+
+      await addEvent(session, TOPICS.INTERVIEW_COMPLETED, interview._id, {
+        interviewId: String(interview._id),
+      });
+      if (assistantId) {
+        await addEvent(session, TOPICS.VAPI_CLEANUP, interview._id, { assistantId });
+      }
+    });
+
+    res.status(200).json({ success: true, feedbackStatus: "pending" });
   } catch (error) {
     sendServerError(res, error);
   }

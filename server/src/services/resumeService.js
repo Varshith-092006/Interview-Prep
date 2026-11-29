@@ -17,7 +17,10 @@ const extractText = async (filePath) => {
 
   if (ext === ".pdf") {
     try {
-      const data = await pdfParse(await fs.readFile(filePath));
+      // Give pdf-parse its own copy of the bytes. Small Node buffers live inside a shared
+      // memory pool, and pdf-parse's bundled pdf.js reads the whole pool instead of just
+      // this file's slice, which made small PDFs fail with "bad XRef entry".
+      const data = await pdfParse(new Uint8Array(await fs.readFile(filePath)));
       return data.text;
     } catch (error) {
       if (error.message?.includes("bad XRef entry")) {

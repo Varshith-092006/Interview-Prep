@@ -18,6 +18,10 @@ const resumeSchema = new mongoose.Schema(
     },
 
     atsScore: { type: Number, default: 0 }, // 0–100
+
+    // Analysis runs in the background (resume.uploaded event).
+    status: { type: String, enum: ["processing", "ready", "failed"], default: "ready" },
+    error: { type: String, default: "" },
   },
   { timestamps: true }
 );

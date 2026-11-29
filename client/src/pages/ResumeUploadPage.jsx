@@ -2,6 +2,7 @@ import { useState } from "react";
 import { motion } from "framer-motion";
 import toast from "react-hot-toast";
 import api from "../services/api";
+import usePolling from "../hooks/usePolling";
 import { Card, Page, PageHeader, PrimaryButton } from "../components/ui";
 
 const MAX_SIZE_MB = 5;
@@ -133,16 +134,24 @@ const AnalysisResult = ({ analysis }) => (
 
 const ResumeUploadPage = () => {
   const [file, setFile] = useState(null);
-  const [analysis, setAnalysis] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [resumeId, setResumeId] = useState(null);
+
+  // Analysis runs in the background on the server; poll until it is ready or failed.
+  const { data } = usePolling(resumeId ? `/resumes/${resumeId}` : null, {
+    isDone: (res) => res.resume?.status !== "processing",
+  });
+  const resume = resumeId ? data?.resume : null;
+  const analyzing = uploading || resume?.status === "processing" || (resumeId && !resume);
+  const analysis = resume?.status === "ready" ? { ...resume.parsedData, atsScore: resume.atsScore } : null;
 
   const selectFile = (selected) => {
     if (!selected) return;
     const error = validateFile(selected);
     if (error) return toast.error(error);
     setFile(selected);
-    setAnalysis(null);
+    setResumeId(null);
   };
 
   const handleUpload = async () => {
@@ -151,8 +160,7 @@ const ResumeUploadPage = () => {
       const formData = new FormData();
       formData.append("resume", file);
       const { data } = await api.post("/resumes", formData);
-      setAnalysis(data.analysis);
-      toast.success("Resume analyzed successfully");
+      setResumeId(data.resume._id);
     } catch (error) {
       toast.error(error.response?.data?.message || "Resume upload failed");
     } finally {
@@ -213,13 +221,19 @@ const ResumeUploadPage = () => {
 
         <PrimaryButton
           onClick={handleUpload}
-          disabled={!file || uploading}
-          loading={uploading}
+          disabled={!file || analyzing}
+          loading={analyzing}
           loadingText="Analyzing..."
           className="mt-6 py-4"
         >
           Upload & Analyze
         </PrimaryButton>
+
+        {resume?.status === "failed" && (
+          <div className="mt-6 p-4 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-sm">
+            {resume.error || "We couldn't analyze this resume."}
+          </div>
+        )}
 
         {analysis && <AnalysisResult analysis={analysis} />}
       </Card>
