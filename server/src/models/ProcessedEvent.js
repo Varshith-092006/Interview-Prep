@@ -1,11 +1,10 @@
 const mongoose = require("mongoose");
 
-// Idempotent consumer ("inbox"): records which events a consumer already handled.
-// Kafka delivers at-least-once, so after a crash or rebalance the same message can
-// arrive again; this lets the consumer skip it instead of doing the work twice.
+// Remembers which jobs are already done, so a job that arrives twice is skipped.
+// _id looks like "feedback-generator:<eventId>". Rows are deleted after 30 days.
 const processedEventSchema = new mongoose.Schema({
-  _id: { type: String }, // "<consumer>:<eventId>"
-  processedAt: { type: Date, default: Date.now, expires: 30 * 24 * 60 * 60 }, // kept 30 days
+  _id: { type: String },
+  processedAt: { type: Date, default: Date.now, expires: 30 * 24 * 60 * 60 },
 });
 
 module.exports = mongoose.model("ProcessedEvent", processedEventSchema);

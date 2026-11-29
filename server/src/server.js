@@ -11,7 +11,7 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
 
 const app = require("./app");
 const relay = require("./events/relay");
-const bus = require("./events/bus");
+const kafka = require("./events/kafka");
 
 const PORT = process.env.PORT || 5000;
 
@@ -26,22 +26,19 @@ const start = async () => {
 
   const server = app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
 
-  if (bus.mode() === "kafka") {
-    // Topics are normally created by the worker; doing it here too is harmless.
-    // If Kafka is down, the API still works and the relay keeps retrying.
-    require("./events/kafka")
-      .ensureTopics()
-      .catch((error) => console.warn("[kafka] could not create topics yet:", error.message));
+  // With Kafka, make sure the topics exist. If Kafka is down the API still works;
+  // jobs wait in MongoDB and the relay sends them once Kafka is back.
+  if (kafka.useKafka()) {
+    kafka.createTopics().catch((error) => console.warn("[kafka] could not create topics yet:", error.message));
   }
 
-  // Set RUN_RELAY=false on extra API instances if you want only some to run it.
-  if (process.env.RUN_RELAY !== "false") relay.start();
+  relay.start();
 
   const shutdown = async () => {
     console.log("Shutting down...");
     server.close();
     await relay.stop();
-    await require("./events/kafka").disconnectProducer();
+    await kafka.disconnect();
     await mongoose.disconnect();
     process.exit(0);
   };

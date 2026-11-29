@@ -27,14 +27,14 @@ app.get("/api/health", async (req, res) => {
   const dbUp = mongoose.connection.readyState === 1;
   const [pending, failed] = dbUp
     ? await Promise.all([
-        OutboxEvent.countDocuments({ status: { $in: ["pending", "processing"] } }),
+        OutboxEvent.countDocuments({ status: "pending" }),
         OutboxEvent.countDocuments({ status: "failed" }),
       ])
     : [null, null];
   res.status(dbUp ? 200 : 503).json({
     status: dbUp ? "ok" : "degraded",
     database: dbUp ? "connected" : "disconnected",
-    eventBus: require("./events/bus").mode(),
+    eventBus: require("./events/kafka").useKafka() ? "kafka" : "inline",
     outbox: { pending, failed },
   });
 });

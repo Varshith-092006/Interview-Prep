@@ -103,14 +103,12 @@ AI-Interview-Prep/
         ├── config/gemini.js      ← Gemini client: generateJSON(prompt)
         ├── routes/               ← URL → controller (auth, resume, interview, voice, feedback, analytics)
         ├── controllers/          ← HTTP handlers for each feature
-        ├── events/               ← event-driven layer (see docs/kafka-architecture.md)
+        ├── events/               ← background jobs (see docs/kafka-architecture.md)
         │   ├── topics.js             ← topic names + partition counts
-        │   ├── outbox.js             ← inTransaction() + addEvent(): data and event saved atomically
-        │   ├── relay.js              ← publishes pending outbox events, retries with backoff
-        │   ├── bus.js                ← routes events to Kafka or straight to a handler (inline)
-        │   ├── kafka.js · consumers.js ← producer, topic setup, consumer groups + dead-letter
-        │   ├── idempotency.js        ← skip events a consumer already processed
-        │   └── handlers/             ← resumeAnalyzer, feedbackGenerator, vapiCleaner, notifier
+        │   ├── outbox.js             ← inTransaction() + addEvent(): save data and its job together
+        │   ├── relay.js              ← every second: send waiting jobs to Kafka (or run them without Kafka)
+        │   ├── kafka.js              ← connect, send, create topics, consumers
+        │   └── handlers/             ← the job code + "already done?" check
         ├── services/
         │   ├── interviewPrompt.js    ← builds the interviewer's instructions
         │   ├── vapiService.js        ← create/delete Vapi assistants
@@ -229,7 +227,6 @@ No pre-made assistant is needed: the server creates one per interview. To stop o
 | server | `npm run dev`    | Start API with auto-reload |
 | server | `npm start`      | Start API (production)     |
 | server | `npm run worker` | Start Kafka consumers (scale by running more) |
-| server | `npm run kafka:topics` | Create the Kafka topics |
 | root   | `docker compose up -d` | Local MongoDB replica set + Kafka + Kafka UI |
 | client | `npm run dev`    | Start dev server           |
 | client | `npm run build`  | Production build → `dist/` |
@@ -241,7 +238,7 @@ No pre-made assistant is needed: the server creates one per interview. To stop o
 - Every state change and the event it triggers are saved in **one MongoDB transaction** (transactional outbox),
   so an event can't be lost or published for a change that didn't happen.
 - If Kafka is down, events wait in MongoDB and are published automatically when it is back.
-- Consumers are idempotent: redelivered messages are skipped, and failures go to a `dead-letter` topic after 3 tries.
+- A job that arrives twice is skipped; a job that fails 3 times marks the interview/resume `failed` so the user can retry.
 - Details and failure table: [docs/kafka-architecture.md](docs/kafka-architecture.md).
 
 ## Security notes
