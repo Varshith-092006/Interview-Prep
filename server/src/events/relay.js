@@ -42,7 +42,7 @@ const claimNext = () => {
       ],
     },
     { $set: { status: "processing", lockedUntil: new Date(now.getTime() + LOCK_MS) } },
-    { sort: { nextAttemptAt: 1 }, new: true }
+    { sort: { nextAttemptAt: 1 }, returnDocument: "after" }
   );
 };
 
