@@ -13,5 +13,6 @@ const uploadLimit = rateLimit({
 
 router.post("/", auth, uploadLimit, upload.single("resume"), c.uploadResume);
 router.get("/", auth, c.getMyResumes);
+router.get("/:id", auth, c.getResume); // poll analysis status
 
 module.exports = router;

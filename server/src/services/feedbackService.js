@@ -1,10 +1,8 @@
-// Grades a finished interview: transcript -> Gemini -> saved Feedback report.
+// Grades a finished interview: transcript -> Gemini -> Feedback report data.
+// Used by the feedback-generator event handler (events/handlers/feedbackGenerator.js).
 
-const Feedback = require("../models/Feedback");
-const Interview = require("../models/Interview");
 const Transcript = require("../models/Transcript");
 const { generateJSON } = require("../config/gemini");
-const { clientError } = require("../utils/http");
 const { isOutOf100, score10, text, strings, objects } = require("../utils/sanitize");
 
 const MAX_TRANSCRIPT_CHARS = 60000;
@@ -75,15 +73,18 @@ const toFeedbackDoc = (interviewId, ai) => {
   };
 };
 
-const createFeedback = async (interview) => {
+const NO_ANSWERS_MESSAGE =
+  "No answers were recorded in this interview, so there is nothing to grade. Start a new interview and answer at least one question.";
+
+// Grade an interview's transcript with Gemini.
+// Returns { feedback, score } ready to save, or { noAnswers, message } if the candidate never spoke.
+// Throws on Gemini/network errors so the event can be retried.
+const gradeInterview = async (interview) => {
   const transcripts = await Transcript.find({ interview: interview._id }).sort({ createdAt: 1 });
 
   // Nothing the candidate said means nothing to grade; don't invent a score.
   if (!transcripts.some((t) => t.speaker === "User" && t.text.trim())) {
-    throw clientError(
-      "No answers were recorded in this interview, so there is nothing to grade. Start a new interview and answer at least one question.",
-      422
-    );
+    return { noAnswers: true, message: NO_ANSWERS_MESSAGE };
   }
 
   const transcriptText = transcripts
@@ -91,40 +92,11 @@ const createFeedback = async (interview) => {
     .join("\n")
     .slice(-MAX_TRANSCRIPT_CHARS);
 
-  const doc = toFeedbackDoc(interview._id, await generateJSON(buildPrompt(interview, transcriptText)));
-
-  let feedback;
-  try {
-    feedback = await Feedback.create(doc);
-  } catch (error) {
-    // Another request saved feedback first (unique index): use that one.
-    if (error.code === 11000) return Feedback.findOne({ interview: interview._id });
-    throw error;
-  }
+  const feedback = toFeedbackDoc(interview._id, await generateJSON(buildPrompt(interview, transcriptText)));
 
   // The interview's overall score is the mean of the three category scores.
-  const mean = (doc.technicalScore + doc.communicationScore + doc.confidenceScore) / 3;
-  await Interview.updateOne({ _id: interview._id }, { score: Math.round(mean * 10) / 10 });
-
-  return feedback;
+  const mean = (feedback.technicalScore + feedback.communicationScore + feedback.confidenceScore) / 3;
+  return { feedback, score: Math.round(mean * 10) / 10 };
 };
 
-// If the same interview is requested again while it is being graded
-// (e.g. a double click), share the one Gemini call instead of starting another.
-const inFlight = new Map();
-
-const getOrCreateFeedback = async (interview) => {
-  const existing = await Feedback.findOne({ interview: interview._id });
-  if (existing) return { feedback: existing, created: false };
-
-  const key = String(interview._id);
-  if (!inFlight.has(key)) {
-    inFlight.set(
-      key,
-      createFeedback(interview).finally(() => inFlight.delete(key))
-    );
-  }
-  return { feedback: await inFlight.get(key), created: true };
-};
-
-module.exports = { getOrCreateFeedback };
+module.exports = { gradeInterview };

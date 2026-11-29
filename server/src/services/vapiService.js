@@ -21,7 +21,9 @@ const vapiRequest = async (path, options = {}) => {
 
   if (!response.ok) {
     const body = await response.text();
-    throw new Error(`Vapi ${options.method || "GET"} ${path} failed (${response.status}): ${body}`);
+    const error = new Error(`Vapi ${options.method || "GET"} ${path} failed (${response.status}): ${body}`);
+    error.status = response.status;
+    throw error;
   }
   return response.status === 204 ? null : response.json();
 };
@@ -48,13 +50,15 @@ const createAssistant = async (interview, resumeData) => {
   return assistant.id;
 };
 
-// Best effort: a failed cleanup must never block the user.
+// Delete an assistant. Throws on failure so the vapi.cleanup event is retried;
+// an assistant that is already gone counts as success.
 const deleteAssistant = async (assistantId) => {
   if (!assistantId) return;
   try {
     await vapiRequest(`/assistant/${encodeURIComponent(assistantId)}`, { method: "DELETE" });
   } catch (error) {
-    console.error("Failed to delete Vapi assistant:", error.message);
+    if (error.status === 404) return;
+    throw error;
   }
 };
 

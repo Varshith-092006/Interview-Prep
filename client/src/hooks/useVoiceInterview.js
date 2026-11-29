@@ -1,7 +1,7 @@
 // All the Vapi voice-call logic for the interview page:
 //   start()  -> server creates the assistant -> browser joins the call
 //   during   -> each final transcript line is saved to the server
-//   finish() -> stop call -> mark complete -> generate feedback -> go to report
+//   finish() -> stop call -> mark complete (server queues grading) -> go to report page
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -74,20 +74,14 @@ export default function useVoiceInterview(interviewId) {
 
     try {
       await stopCall();
+      // The server marks the interview complete and queues grading as an event;
+      // the feedback page shows progress until the report is ready.
       await api.post(`/voice/${interviewId}/complete`);
-      await api.post(`/feedback/${interviewId}`);
-      toast.success("Interview completed", { id: toastId });
-      navigate(`/feedback/${interviewId}`);
-    } catch (error) {
-      if (error.response?.status === 422) {
-        // The candidate never answered, so there is nothing to grade.
-        toast.error(error.response.data.message, { id: toastId, duration: 6000 });
-        navigate("/dashboard");
-      } else {
-        toast.error("Couldn't generate feedback. You can retry from the feedback page.", { id: toastId });
-        navigate(`/feedback/${interviewId}`);
-      }
+      toast.success("Interview complete. Grading your answers...", { id: toastId });
+    } catch {
+      toast.error("Couldn't finish the interview cleanly. Check the report page.", { id: toastId });
     }
+    navigate(`/feedback/${interviewId}`);
   }, [interviewId, navigate]);
 
   // Save one finished line of speech. Partial (in-progress) transcripts are skipped.

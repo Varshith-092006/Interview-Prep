@@ -20,6 +20,25 @@ app.use(
 );
 app.use(express.json({ limit: "100kb" }));
 
+// Health check: database state and the outbox backlog (pending = waiting for the broker).
+app.get("/api/health", async (req, res) => {
+  const mongoose = require("mongoose");
+  const OutboxEvent = require("./models/OutboxEvent");
+  const dbUp = mongoose.connection.readyState === 1;
+  const [pending, failed] = dbUp
+    ? await Promise.all([
+        OutboxEvent.countDocuments({ status: { $in: ["pending", "processing"] } }),
+        OutboxEvent.countDocuments({ status: "failed" }),
+      ])
+    : [null, null];
+  res.status(dbUp ? 200 : 503).json({
+    status: dbUp ? "ok" : "degraded",
+    database: dbUp ? "connected" : "disconnected",
+    eventBus: require("./events/bus").mode(),
+    outbox: { pending, failed },
+  });
+});
+
 app.use("/api/auth", require("./routes/authRoutes"));
 app.use("/api/resumes", require("./routes/resumeRoutes"));
 app.use("/api/interviews", require("./routes/interviewRoutes"));

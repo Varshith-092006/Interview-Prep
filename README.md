@@ -21,6 +21,7 @@ type, have a live voice conversation, then get an AI-graded report with scores a
 - **Frontend:** React 19, Vite, Tailwind CSS 4, Framer Motion, React Router 7, Zustand, Recharts, Vapi Web SDK
 - **Backend:** Node.js, Express 5, MongoDB + Mongoose, JWT + bcrypt, Multer, pdf-parse, mammoth, Nodemailer
 - **AI:** Google Gemini 2.5 Flash (resume analysis + grading, JSON mode) · Vapi (real-time voice, GPT-4o-mini interviewer)
+- **Events:** Apache Kafka (kafkajs) with a transactional outbox in MongoDB — or in-process when `EVENT_BUS=inline`
 
 ---
 
@@ -41,10 +42,13 @@ React page ──► services/api.js (adds JWT) ──► Express route ──�
 2. **Start** — `POST /api/voice/:id/start`: the server builds the interviewer prompt from the settings + resume,
    creates a Vapi assistant with its private key and returns only the **assistant ID**. The browser joins the call.
 3. **Talk** — every finished sentence is saved with `POST /api/voice/:id/transcript`.
-4. **Finish** — when the AI hangs up (or you click *End*), `POST /api/voice/:id/complete` marks it done and deletes the assistant.
-5. **Grade** — `POST /api/feedback/:id` sends the transcript to Gemini and stores the report. The browser opens `/feedback/:id`.
+4. **Finish** — when the AI hangs up (or you click *End*), `POST /api/voice/:id/complete` marks it done and, in the
+   **same MongoDB transaction**, queues two events: `interview.completed` and `vapi.cleanup`.
+5. **Grade** — a background worker consumes `interview.completed`, grades the transcript with Gemini and saves the
+   report. The feedback page polls `GET /api/feedback/:id` and shows the report as soon as it is ready.
 
-More detail with diagrams: [docs/interview-flow.md](docs/interview-flow.md).
+More detail with diagrams: [docs/interview-flow.md](docs/interview-flow.md) · Kafka topics, partitions and the
+outbox pattern: [docs/kafka-architecture.md](docs/kafka-architecture.md).
 
 ---
 
@@ -53,8 +57,10 @@ More detail with diagrams: [docs/interview-flow.md](docs/interview-flow.md).
 ```
 AI-Interview-Prep/
 ├── README.md                     ← you are here
+├── docker-compose.yml            ← local MongoDB replica set + Kafka + Kafka UI
 ├── docs/
 │   ├── interview-flow.md         ← step-by-step interview flow with diagram
+│   ├── kafka-architecture.md     ← topics, partitions, outbox pattern, failure handling
 │   └── project-explanation.md    ← how to present this project in an interview
 │
 ├── client/                       ← React frontend (Vite)
@@ -69,6 +75,7 @@ AI-Interview-Prep/
 │       ├── store/authStore.js    ← Zustand: user + token
 │       ├── hooks/
 │       │   ├── useFetch.js           ← load data from a GET endpoint
+│       │   ├── usePolling.js         ← re-check background work until it finishes
 │       │   └── useVoiceInterview.js  ← all Vapi call logic (start, transcripts, finish)
 │       ├── components/
 │       │   ├── ui.jsx                ← Logo, Spinner, PrimaryButton, PasswordInput, Page, Card, PageHeader, EmptyState
@@ -90,18 +97,27 @@ AI-Interview-Prep/
     ├── uploads/                  ← resumes live here only while being parsed (git-ignored)
     └── src/
         ├── server.js             ← entry: check config, connect MongoDB, listen
+        ├── worker.js             ← Kafka consumer process (EVENT_BUS=kafka)
         ├── app.js                ← middleware + mounts one router per feature
         ├── constants.js          ← modes, difficulties, seniorities
         ├── config/gemini.js      ← Gemini client: generateJSON(prompt)
         ├── routes/               ← URL → controller (auth, resume, interview, voice, feedback, analytics)
         ├── controllers/          ← HTTP handlers for each feature
+        ├── events/               ← event-driven layer (see docs/kafka-architecture.md)
+        │   ├── topics.js             ← topic names + partition counts
+        │   ├── outbox.js             ← inTransaction() + addEvent(): data and event saved atomically
+        │   ├── relay.js              ← publishes pending outbox events, retries with backoff
+        │   ├── bus.js                ← routes events to Kafka or straight to a handler (inline)
+        │   ├── kafka.js · consumers.js ← producer, topic setup, consumer groups + dead-letter
+        │   ├── idempotency.js        ← skip events a consumer already processed
+        │   └── handlers/             ← resumeAnalyzer, feedbackGenerator, vapiCleaner, notifier
         ├── services/
         │   ├── interviewPrompt.js    ← builds the interviewer's instructions
         │   ├── vapiService.js        ← create/delete Vapi assistants
         │   ├── resumeService.js      ← extract text + Gemini resume analysis
         │   ├── feedbackService.js    ← Gemini grading of a transcript
         │   └── analyticsService.js   ← dashboard statistics
-        ├── models/               ← User, Resume, Interview, Transcript, Feedback
+        ├── models/               ← User, Resume, Interview, Transcript, Feedback, OutboxEvent, ProcessedEvent
         ├── middleware/           ← auth (JWT), upload (Multer), rateLimit, errorHandler
         └── utils/                ← http responses, input validation, AI-output sanitizing, email
 ```
@@ -120,8 +136,9 @@ Users can only ever access their **own** interviews, resumes and feedback.
 | PUT    | `/api/auth/me`                         | Update name / email                       |
 | POST   | `/api/auth/forgot-password`            | Email a reset link                        |
 | POST   | `/api/auth/reset-password/:token`      | Set a new password                        |
-| POST   | `/api/resumes`                         | Upload + analyze a resume (form field `resume`) |
+| POST   | `/api/resumes`                         | Upload a resume (form field `resume`) → 202, analyzed in the background |
 | GET    | `/api/resumes`                         | My resumes                                |
+| GET    | `/api/resumes/:id`                     | One resume + analysis status (`processing` / `ready` / `failed`) |
 | POST   | `/api/interviews`                      | Create an interview                       |
 | GET    | `/api/interviews`                      | My interviews                             |
 | GET    | `/api/interviews/:id`                  | One interview                             |
@@ -129,9 +146,10 @@ Users can only ever access their **own** interviews, resumes and feedback.
 | POST   | `/api/voice/:id/start`                 | Create the Vapi assistant → `{ assistantId }` |
 | POST   | `/api/voice/:id/transcript`            | Save one spoken line                      |
 | POST   | `/api/voice/:id/complete`              | End the interview                         |
-| GET    | `/api/feedback/:id`                    | The report (or `null`)                    |
-| POST   | `/api/feedback/:id`                    | Generate the report with Gemini           |
+| GET    | `/api/feedback/:id`                    | `{ feedback, status }` — status `pending` while grading |
+| POST   | `/api/feedback/:id`                    | Queue grading again (e.g. after a failure) → 202 |
 | GET    | `/api/analytics`                       | Dashboard statistics                      |
+| GET    | `/api/health`                          | Database state, event-bus mode, outbox backlog (no login) |
 
 ---
 
@@ -158,7 +176,7 @@ cp client/.env.example client/.env
 | Variable                         | Description                                                      |
 | -------------------------------- | ---------------------------------------------------------------- |
 | `PORT`                           | API port (default `5000`)                                        |
-| `MONGO_URI`                      | MongoDB connection string                                        |
+| `MONGO_URI`                      | MongoDB connection string — must be a **replica set** (Atlas is; locally use `docker compose`) |
 | `JWT_SECRET`                     | Random string, **at least 32 characters** (the server refuses to start otherwise) |
 | `GEMINI_API_KEY`                 | Google Gemini API key                                            |
 | `CLIENT_URL`                     | Frontend URL, used for CORS and password-reset links             |
@@ -166,6 +184,8 @@ cp client/.env.example client/.env
 | `VAPI_PUBLIC_KEY`                | Vapi public key                                                  |
 | `SMTP_HOST` … `FROM_NAME`        | Optional email settings. Without them, reset emails go to a free Ethereal test inbox and the preview link is printed in the console |
 | `VAPI_MODEL`, `VAPI_VOICE_ID`, … | Optional: change the interviewer's LLM or voice                  |
+| `EVENT_BUS`                      | `inline` (default, no Kafka) or `kafka` (run `npm run worker` too)  |
+| `KAFKA_BROKERS`, `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_REPLICATION_FACTOR` | Kafka connection (only with `EVENT_BUS=kafka`) |
 
 **`client/.env`**
 
@@ -208,10 +228,21 @@ No pre-made assistant is needed: the server creates one per interview. To stop o
 | ------ | ---------------- | -------------------------- |
 | server | `npm run dev`    | Start API with auto-reload |
 | server | `npm start`      | Start API (production)     |
+| server | `npm run worker` | Start Kafka consumers (scale by running more) |
+| server | `npm run kafka:topics` | Create the Kafka topics |
+| root   | `docker compose up -d` | Local MongoDB replica set + Kafka + Kafka UI |
 | client | `npm run dev`    | Start dev server           |
 | client | `npm run build`  | Production build → `dist/` |
 | client | `npm run lint`   | ESLint                     |
 | root   | `npx prettier --write .` | Format all code with the shared `.prettierrc` |
+
+## Reliability (Kafka + outbox)
+
+- Every state change and the event it triggers are saved in **one MongoDB transaction** (transactional outbox),
+  so an event can't be lost or published for a change that didn't happen.
+- If Kafka is down, events wait in MongoDB and are published automatically when it is back.
+- Consumers are idempotent: redelivered messages are skipped, and failures go to a `dead-letter` topic after 3 tries.
+- Details and failure table: [docs/kafka-architecture.md](docs/kafka-architecture.md).
 
 ## Security notes
 

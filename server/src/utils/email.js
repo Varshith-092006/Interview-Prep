@@ -57,4 +57,17 @@ const sendPasswordResetEmail = (to, resetUrl) =>
       </div>`,
   });
 
-module.exports = { sendPasswordResetEmail };
+const sendReportReadyEmail = (to, name, reportUrl, score) =>
+  sendEmail({
+    to,
+    subject: "Your PrepWise interview report is ready",
+    text: `Hi ${name},\n\nYour interview has been graded (overall ${score}/10).\nSee the full report: ${reportUrl}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <h2 style="color: #6366f1;">Your report is ready</h2>
+        <p>Hi ${name}, your interview has been graded. Overall score: <strong>${score}/10</strong>.</p>
+        <p><a href="${reportUrl}" style="background-color: #6366f1; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; display: inline-block;">View report</a></p>
+      </div>`,
+  });
+
+module.exports = { sendPasswordResetEmail, sendReportReadyEmail };

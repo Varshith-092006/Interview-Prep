@@ -17,6 +17,14 @@ const interviewSchema = new mongoose.Schema(
     score: { type: Number, default: 0 }, // 0–10, set when feedback is generated
     bookmarked: { type: Boolean, default: false },
 
+    // Grading runs in the background (interview.completed event).
+    feedbackStatus: {
+      type: String,
+      enum: ["none", "pending", "ready", "failed", "no_answers"],
+      default: "none",
+    },
+    feedbackError: { type: String, default: "" },
+
     // Vapi assistant created for this interview; deleted when it ends.
     vapiAssistantId: { type: String, default: "", select: false },
 
